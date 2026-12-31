@@ -1,0 +1,4 @@
+interface:
+  display_name: "Preview Dark PDF"
+  short_description: "Make scans searchable in Apple Preview dark mode"
+  default_prompt: "Use $preview-dark-pdf to make this PDF searchable and compatible with Apple Preview’s dark appearance."
