@@ -37,56 +37,71 @@ def prepare(source, folder, number):
     # geometry. The 2,100-pixel limit bounds the work for large originals.
     prefix = folder / str(number)
     subprocess.run(["pdftoppm", "-cropbox", "-f", str(number), "-l", str(number),
-                    "-singlefile", "-scale-to", "2100", "-gray", "-png",
+                    "-singlefile", "-scale-to", "2100", "-png",
                     str(source), str(prefix)], check=True)
     path = prefix.with_suffix(".png")
     with Image.open(path) as image:
-        grey = image.convert("L")
+        colour = image.convert("RGB")
+    grey = colour.convert("L")
     width, height = grey.size
     # Estimate the paper brightness from nearby light pixels. Working at a
     # smaller scale smooths out fine print while retaining broad shadows.
     small = grey.resize((max(1, width // 10), max(1, height // 10)))
     paper = small.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(2))
     background = np.asarray(paper.resize(grey.size), dtype=np.int16)
-    # Signed subtraction avoids wraparound. The floor of 192 keeps dark
-    # regions such as solid diagram fills from being mistaken for paper.
-    ink = np.maximum(background, 192) - np.asarray(grey)
-    # Suppress faint noise and encode paper plus 12 ink shades in the PNG.
-    # draw_scan reverses the 21-step encoding to recover the shade indices.
+    # The floor of 192 keeps dark regions such as solid diagram fills from
+    # being mistaken for paper.
+    background = np.maximum(background, 192)
+    # Signed subtraction avoids wraparound.
+    ink = background - np.asarray(grey)
+    # Suppress faint noise and reduce neutral pixels to paper plus 12 greys.
     levels = np.clip(np.rint((ink - 6) / 12), 0, 12).astype(np.uint8)
-    Image.fromarray(255 - levels * 21).save(path)
+    result = np.repeat((255 - levels * 21)[..., None], 3, axis=2)
+    # Coloured pixels keep their own colour, brightened by the same amount as
+    # the paper. Coarse steps of 32 limit noise and the number of fill colours.
+    rgb = np.asarray(colour, dtype=np.float32) * (255 / background)[..., None]
+    rgb = np.clip(rgb, 0, 255)
+    coloured = np.ptp(rgb, axis=2) >= 40
+    result[coloured] = np.minimum(np.rint(rgb[coloured] / 32) * 32, 255)
+    Image.fromarray(result.astype(np.uint8)).save(path)
     return path
 
 
 def draw_scan(canvas, path, width, height):
     # Preview recolours PDF paths. Group adjacent pixels into horizontal runs.
     with Image.open(path) as image:
-        levels = (255 - np.asarray(image)) // 21
-    rows, columns = levels.shape
+        pixels = np.asarray(image.convert("RGB"), dtype=np.int32)
+    codes = pixels[..., 0] << 16 | pixels[..., 1] << 8 | pixels[..., 2]
+    rows, columns = codes.shape
     canvas.saveState()
     canvas.scale(width / columns, height / rows)
-    paths = [canvas.beginPath() for _ in range(13)]
-    counts = [0] * 13
-    for y, row in enumerate(levels):
-        edges = np.flatnonzero(np.diff(row, prepend=0, append=0))
+    paths = {}
+    counts = {}
+
+    def flush(code):
+        canvas.setFillColorRGB((code >> 16) / 255, (code >> 8 & 255) / 255,
+                               (code & 255) / 255)
+        canvas.drawPath(paths.pop(code), stroke=0, fill=1)
+        del counts[code]
+
+    for y, row in enumerate(codes):
+        edges = np.flatnonzero(np.diff(row, prepend=-1, append=-1))
         for left, right in zip(edges, edges[1:]):
-            shade = row[left]
+            code = int(row[left])
             # Leave paper unpainted so Preview can supply its own background.
-            if not shade:
+            if code == 0xFFFFFF:
                 continue
+            if code not in paths:
+                paths[code] = canvas.beginPath()
+                counts[code] = 0
             # Image rows start at the top. PDF coordinates start at the bottom.
-            paths[shade].rect(int(left), rows - y - 1, int(right - left), 1)
-            counts[shade] += 1
-            # Flush each shade in batches to bound the size of individual paths.
-            if counts[shade] == 500:
-                canvas.setFillGray(1 - shade / 12)
-                canvas.drawPath(paths[shade], stroke=0, fill=1)
-                paths[shade] = canvas.beginPath()
-                counts[shade] = 0
-    for shade, count in enumerate(counts):
-        if count:
-            canvas.setFillGray(1 - shade / 12)
-            canvas.drawPath(paths[shade], stroke=0, fill=1)
+            paths[code].rect(int(left), rows - y - 1, int(right - left), 1)
+            counts[code] += 1
+            # Flush each colour in batches to bound the size of individual paths.
+            if counts[code] == 500:
+                flush(code)
+    for code in list(paths):
+        flush(code)
     canvas.restoreState()
 
 
